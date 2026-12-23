@@ -2,23 +2,6 @@ FROM debian:bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update \
- && apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
-    gcc \
-    python3 \
-    vim \
-    unzip \
-    ruby \
-    nodejs \
-    fakeroot \
-    dbus \
-    patch \
-    ucf \
-    file \
-    make \
-    curl \
- && rm -rf /var/lib/apt/lists/*
-
 RUN useradd -m user && echo "user:password" | chpasswd
 
 USER user
