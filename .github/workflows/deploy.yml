@@ -41,50 +41,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: DOCKERFILE_PATH.
+      - name: Check Dockerfile
         shell: bash
         run: |
-          if [ ! -f "${{ github.event.inputs.DOCKERFILE_PATH }}" ]; then
-            echo "::error title=Invalid Dockerfile path::No file found"
-            echo "terminate=true" >> $GITHUB_ENV
+          if [ ! -f "${{ inputs.DOCKERFILE_PATH }}" ]; then
+            echo "::error title=Invalid Dockerfile path::File not found"
+            exit 1
           fi
 
-      - name: Github Pages config guard clause
-        if: ${{ github.event.inputs.DEPLOY_TO_GITHUB_PAGES == 'true' }}
+      - name: Check GitHub Pages configuration
+        if: ${{ inputs.DEPLOY_TO_GITHUB_PAGES }}
         run: |
-          set +e
-          gh api \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            /repos/${{ github.repository }}/pages > pages_response
-
-          if [ "$?" -ne 0 ]; then
-            echo "::error title=Pages configuration error::Check GitHub Pages settings"
-            echo "terminate=true" >> $GITHUB_ENV
+          gh api /repos/${{ github.repository }}/pages > pages_response
+          if [[ "$(jq -r .build_type pages_response)" != "workflow" ]]; then
+            echo "::error::Select GitHub Actions as Pages source"
+            exit 1
           fi
-          set -e
-
-          if [[ "$(jq --compact-output --raw-output .build_type pages_response)" != "workflow" ]]; then
-            echo "::error title=Pages configuration error::Select GitHub Actions as deployment source"
-            echo "terminate=true" >> $GITHUB_ENV
-          fi
-
           rm -f pages_response
-
-      - name: Terminate run if error occurred.
-        run: |
-          if [[ "$terminate" == "true" ]]; then
-            gh run cancel ${{ github.run_id }}
-            gh run watch ${{ github.run_id }}
-          fi
 
   build:
     needs: guard_clause
     runs-on: ubuntu-latest
 
     env:
-      TAG: "ext2-webvm-base-image"
-      IMAGE_SIZE: '${{ github.event.inputs.IMAGE_SIZE }}'
+      TAG: ext2-webvm-base-image
+      IMAGE_SIZE: ${{ inputs.IMAGE_SIZE }}
       DEPLOY_DIR: /webvm_deploy/
 
     permissions:
@@ -93,67 +74,79 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Generate the image_name.
-        id: image_name_gen
+      - name: Generate image name
         run: |
-          echo "IMAGE_NAME=$(basename ${{ github.event.inputs.DOCKERFILE_PATH }})_$(date +%Y%m%d)_${{ github.run_id }}.ext2" >> $GITHUB_ENV
+          echo "IMAGE_NAME=$(basename ${{ inputs.DOCKERFILE_PATH }})_$(date +%Y%m%d)_${{ github.run_id }}.ext2" >> $GITHUB_ENV
 
-      - run: sudo mkdir -p $DEPLOY_DIR
+      - name: Create deployment directory
+        run: sudo mkdir -p "$DEPLOY_DIR"
 
-      # Docker build with host networking for DNS resolution
+      # Configure DNS on the GitHub runner's Docker daemon.
+      - name: Configure Docker DNS
+        run: |
+          sudo mkdir -p /etc/docker
+          echo '{"dns":["8.8.8.8","1.1.1.1"]}' | sudo tee /etc/docker/daemon.json
+          sudo systemctl restart docker
+          sleep 5
+
+          echo "Checking DNS resolution..."
+          getent hosts deb.debian.org
+
+          echo "Docker DNS configuration:"
+          docker info
+
       - name: Build Docker image
         run: |
           docker build . \
-            --tag $TAG \
-            --file ${{ github.event.inputs.DOCKERFILE_PATH }} \
+            --tag "$TAG" \
+            --file "${{ inputs.DOCKERFILE_PATH }}" \
             --platform=i386 \
             --network=host
 
       - name: Run Docker container
         run: |
-          docker run --dns 8.8.8.8 --dns 8.8.4.4 -d $TAG
-          echo "CONTAINER_ID=$(sudo docker ps -aq)" >> $GITHUB_ENV
+          docker run --dns 8.8.8.8 --dns 1.1.1.1 -d "$TAG"
+          echo "CONTAINER_ID=$(docker ps -q --latest)" >> "$GITHUB_ENV"
 
-      - name: Extracting CMD / Entrypoint and args
+      - name: Extract CMD and Entrypoint
         shell: bash
         run: |
-          cmd=$(sudo docker inspect --format='{{json .Config.Cmd}}' $CONTAINER_ID)
-          entrypoint=$(sudo docker inspect --format='{{json .Config.Entrypoint}}' $CONTAINER_ID)
+          cmd=$(docker inspect --format='{{json .Config.Cmd}}' "$CONTAINER_ID")
+          entrypoint=$(docker inspect --format='{{json .Config.Entrypoint}}' "$CONTAINER_ID")
 
-          if [[ $entrypoint != "null" && $cmd != "null" ]]; then
-            echo "CMD=$(sudo docker inspect $CONTAINER_ID | jq --compact-output '.[0].Config.Entrypoint')" >> $GITHUB_ENV
-            echo "ARGS=$(sudo docker inspect $CONTAINER_ID | jq --compact-output '.[0].Config.Cmd')" >> $GITHUB_ENV
-          elif [[ $cmd != "null" ]]; then
-            echo "CMD=$(sudo docker inspect $CONTAINER_ID | jq --compact-output '.[0].Config.Cmd[:1]')" >> $GITHUB_ENV
-            echo "ARGS=$(sudo docker inspect $CONTAINER_ID | jq --compact-output '.[0].Config.Cmd[1:]')" >> $GITHUB_ENV
+          if [[ "$entrypoint" != "null" && "$cmd" != "null" ]]; then
+            echo "CMD=$(docker inspect "$CONTAINER_ID" | jq -c '.[0].Config.Entrypoint')" >> "$GITHUB_ENV"
+            echo "ARGS=$(docker inspect "$CONTAINER_ID" | jq -c '.[0].Config.Cmd')" >> "$GITHUB_ENV"
+          elif [[ "$cmd" != "null" ]]; then
+            echo "CMD=$(docker inspect "$CONTAINER_ID" | jq -c '.[0].Config.Cmd[:1]')" >> "$GITHUB_ENV"
+            echo "ARGS=$(docker inspect "$CONTAINER_ID" | jq -c '.[0].Config.Cmd[1:]')" >> "$GITHUB_ENV"
           else
-            echo "CMD=$(sudo docker inspect $CONTAINER_ID | jq --compact-output '.[0].Config.Entrypoint[:1]')" >> $GITHUB_ENV
-            echo "ARGS=$(sudo docker inspect $CONTAINER_ID | jq --compact-output '.[0].Config.Entrypoint[1:]')" >> $GITHUB_ENV
+            echo "CMD=$(docker inspect "$CONTAINER_ID" | jq -c '.[0].Config.Entrypoint[:1]')" >> "$GITHUB_ENV"
+            echo "ARGS=$(docker inspect "$CONTAINER_ID" | jq -c '.[0].Config.Entrypoint[1:]')" >> "$GITHUB_ENV"
           fi
 
-      - name: Extracting env, args and cwd.
-        shell: bash
+      - name: Extract environment and working directory
         run: |
-          echo "ENV=$(sudo docker inspect $CONTAINER_ID | jq --compact-output '.[0].Config.Env')" >> $GITHUB_ENV
-          echo "CWD=$(sudo docker inspect $CONTAINER_ID | jq --compact-output '.[0].Config.WorkingDir')" >> $GITHUB_ENV
+          echo "ENV=$(docker inspect "$CONTAINER_ID" | jq -c '.[0].Config.Env')" >> "$GITHUB_ENV"
+          echo "CWD=$(docker inspect "$CONTAINER_ID" | jq -r '.[0].Config.WorkingDir')" >> "$GITHUB_ENV"
 
-      - name: Create ext2 image.
+      - name: Create ext2 image
         run: |
-          sudo fallocate -l $IMAGE_SIZE ${IMAGE_NAME}
-          sudo mkfs.ext2 -r 0 ${IMAGE_NAME}
-          sudo mount -o loop -t ext2 ${IMAGE_NAME} /mnt/
+          sudo fallocate -l "$IMAGE_SIZE" "$IMAGE_NAME"
+          sudo mkfs.ext2 -r 0 "$IMAGE_NAME"
+          sudo mount -o loop -t ext2 "$IMAGE_NAME" /mnt/
 
-      - name: Export and unpack container filesystem contents into mounted ext2 image.
+      - name: Export container filesystem
         run: |
-          sudo docker cp -a ${CONTAINER_ID}:/ /mnt/
+          sudo docker cp -a "$CONTAINER_ID":/ /mnt/
           sudo umount /mnt/
 
-      - name: Generate image split chunks and .meta file
+      - name: Generate image chunks
         run: |
-          sudo split ${IMAGE_NAME} ${DEPLOY_DIR}/${IMAGE_NAME}.c -a 6 -b 128k -x --additional-suffix=.txt
-          sudo bash -c "stat -c%s ${IMAGE_NAME} > ${DEPLOY_DIR}/${IMAGE_NAME}.meta"
+          sudo split "$IMAGE_NAME" "$DEPLOY_DIR/$IMAGE_NAME.c" -a 6 -b 128k -x --additional-suffix=.txt
+          sudo bash -c "stat -c%s '$IMAGE_NAME' > '$DEPLOY_DIR/$IMAGE_NAME.meta'"
 
-      - name: Adjust config_github_terminal.js
+      - name: Adjust WebVM configuration
         run: |
           sed -i 's#IMAGE_URL#"${{ env.IMAGE_NAME }}"#g' config_github_terminal.js
           sed -i 's#CMD#${{ env.CMD }}#g' config_github_terminal.js
@@ -166,20 +159,19 @@ jobs:
           npm install
           WEBVM_MODE=github npm run build
 
-      - name: Copy build
+      - name: Copy website build
         run: |
           rm build/alpine.html
-          sudo mv build/* $DEPLOY_DIR/
+          sudo mv build/* "$DEPLOY_DIR"
 
-      - name: make index.list
+      - name: Generate index.list files
         shell: bash
         run: |
-          find $DEPLOY_DIR -type d | while read -r dir; do
+          find "$DEPLOY_DIR" -type d | while read -r dir; do
             index_list="$dir/index.list"
             sudo rm -f "$index_list"
             sudo ls "$dir" | sudo tee "$index_list" > /dev/null
-            sudo chmod +rw "$index_list"
-            sudo echo "created $index_list"
+            sudo chmod a+rw "$index_list"
           done
 
       - name: Upload GitHub Pages artifact
@@ -187,18 +179,18 @@ jobs:
         with:
           path: ${{ env.DEPLOY_DIR }}
 
-      - name: github release
-        if: ${{ github.event.inputs.GITHUB_RELEASE == 'true' }}
+      - name: Create GitHub release
+        if: ${{ inputs.GITHUB_RELEASE }}
         uses: softprops/action-gh-release@v2
         with:
           target_commitish: ${{ github.sha }}
           tag_name: ext2_image
-          fail_on_unmatched_files: 'true'
+          fail_on_unmatched_files: true
           files: |
             ${{ env.IMAGE_NAME }}
 
   deploy_to_github_pages:
-    if: ${{ github.event.inputs.DEPLOY_TO_GITHUB_PAGES == 'true' }}
+    if: ${{ inputs.DEPLOY_TO_GITHUB_PAGES }}
     needs: build
 
     environment:
