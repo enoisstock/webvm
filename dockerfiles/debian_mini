@@ -1,4 +1,8 @@
 
+FROM debian:bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive
+
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
     gcc \
@@ -15,3 +19,8 @@ RUN apt-get update \
     make \
     curl \
  && rm -rf /var/lib/apt/lists/*
+
+RUN useradd -m user && echo "user:password" | chpasswd
+
+USER user
+WORKDIR /home/user
